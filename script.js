@@ -8,8 +8,21 @@ import { enemyVariation } from './enemyData.js';
 import { stageVariation } from './stageData.js';
 import { PossessionCharacter } from './ownedCharacters.js';
 
+// /////////キャラのアニメーション/////////
 // アニメーション読み込み
 import { lostCharacterAnimation } from './animation.js';
+
+// //////////////////////////////////////
+
+// /////////キャラの特性/////////
+// プレイヤー・エネミー共通
+import { damageReduction, stopAttack, slowAttack, areaAttack, knockBack } from './traits.js';
+// プレイヤーのみ
+import { goldUp } from './traits.js';
+// エネミーのみ
+// import{} from './traits.js';
+
+// //////////////////////////////////////
 
 // ステージデータを配列に変換
 const stages = Object.values(stageVariation);
@@ -91,6 +104,7 @@ const trainingCoins = document.getElementById('trainingCoins');
 const trainingMaterialN = document.getElementById('trainingMaterialN');
 const trainingMaterialR = document.getElementById('trainingMaterialR');
 const trainingMaterialSR = document.getElementById('trainingMaterialSR');
+const trainingMaterialSSR = document.getElementById('trainingMaterialSSR');
 
 // 所持キャラクター一覧
 const trainingCharacterList = document.getElementById('trainingCharacterList');
@@ -114,6 +128,7 @@ const trainingModalCoins = document.getElementById('trainingModalCoins');
 const popupMaterialN = document.getElementById('popupMaterialN');
 const popupMaterialR = document.getElementById('popupMaterialR');
 const popupMaterialSR = document.getElementById('popupMaterialSR');
+const popupMaterialSSR = document.getElementById('popupMaterialSSR');
 
 // 閉じるボタン
 const trainingCloseBtn = document.getElementById('trainingCloseBtn');
@@ -286,7 +301,7 @@ const firstClearRewards = document.getElementById('firstClearRewards');
 const firstClearGold = document.getElementById('firstClearGold');
 const firstClearTickets = document.getElementById('firstClearTickets');
 /* ========================================
-   ⑫ 機能解放ポップアップ関連 
+   ⑫ 機能解放ポップアップ関連
 ======================================== */
 // 機能解放ポップアップの要素取得
 const unlockOverlay = document.getElementById('unlockOverlay');
@@ -309,7 +324,7 @@ unlockCloseBtn.addEventListener('click', () => {
 });
 
 /* ========================================
-   ⑬ BGM関連 
+   ⑬ BGM関連
 ======================================== */
 // タイトル画面のBGM
 const titleBgm = new Audio('./bgm/title.mp3');
@@ -377,11 +392,12 @@ const playerCastle = {
 // レベルアップに必要なお金や素材の管理object
 const playerData = {
     gold: 500,
-    tickets: 3,
+    tickets: 5,
     material: {
         N: 0,
         R: 0,
         SR: 0,
+        SSR: 0,
     }
 }
 
@@ -410,9 +426,9 @@ let currentUnlockedStage = 1;
 loadData();
 
 // ------------------------------------------------------------
-// プレイヤーと敵の情報
+// プレイヤーと敵の情報クラス
 class Character {
-    constructor(name, image, maxHp, atk, atkFast, atkRange, fast, trait, x, y, size) {
+    constructor(name, image, maxHp, atk, atkFast, atkRange, fast, trait, buff, deBuff, attackArea, x, y, size, layer) {
         this.name = name;
         this.image = image;
         this.maxHp = maxHp;
@@ -422,12 +438,29 @@ class Character {
         this.atkRange = atkRange;
         this.fast = fast;
         this.trait = trait;
+        this.buff = buff ?? {};
+        this.deBuff = deBuff ?? {};
+        this.attackArea = attackArea ?? { min: 0, max: 0 };
         this.x = x;
         this.y = y;
         this.size = size;
-        // ここだけの値
+        this.layer = layer ?? { width: 60, height: 60 };
+        // ここだけの値 //
         this.lateAttack = 0;
         this.isMoving = true;
+        //共通のオブジェクト ※キャラにバフ・デバフの変動があった際の数値管理//
+        this.statusEffects = {
+            buff: {},
+            deBuff: {
+                stop: 0,
+                slowAttack: {
+                    remainingTime: 0,
+                    atkFastMultiplier: 1,
+                }
+            },
+        }
+        // 停止中のアニメーションの保管用this
+        this.pausedAnimations = [];
     }
 
     // キャラの横移動時のアニメーション
@@ -458,9 +491,21 @@ class Character {
         )
         this.moveAttack.playbackRate = gameSpeed;
     }
-    // キャラをロストした時のアニメーション
-    lostCharacterAnimation() {
-
+    // アニメーションの一括停止メソッド
+    pauseAnimations() {
+        this.character.getAnimations().forEach((animation) => {
+            if (animation.playState === 'running') {
+                this.pausedAnimations.push(animation);
+                animation.pause();
+            }
+        });
+    }
+    // アニメーションの一括再開メソッド
+    resumeAnimations() {
+        this.pausedAnimations.forEach((animation) => {
+            animation.play();
+        });
+        this.pausedAnimations = [];
     }
 
     // キャラの描写処理
@@ -479,9 +524,14 @@ class Character {
         }
         createCharacter.classList.add('character');
         createCharacter.style.left = `${this.x}px`;
-        createCharacter.style.bottom = `calc(85px + ${this.y}px)`
+        createCharacter.style.bottom = `calc(85px + ${this.y}px)`;
         characterImg.style.width = `${characterSize}px`;
         characterImg.style.height = `${characterSize}px`;
+
+        // レイヤーの親要素へ横・縦の大きさを設定
+        createCharacter.style.width = `${this.layer.width}px`;
+        createCharacter.style.height = `${this.layer.height}px`;
+
         // 完成要素のhtml適用
         characterLayer.appendChild(createCharacter);
         // 要素を外で使えるようにする
@@ -511,31 +561,84 @@ class Character {
         this.x += this.fast * gameSpeed;
         this.character.style.left = `${this.x}px`;
     }
+
+    // hp減算や特性による効果の付与メソッド
+    attackTarget(target) {
+        // hp減算処理 ※ダメージ軽減がある場合はそれを計算
+        target.hp -= damageReduction(this, target);
+        // プレイヤー・エネミーに攻撃した時確率で「ストップ」デバフがかかる
+        stopAttack(this, target);
+        // プレイヤー・エネミーに攻撃した時確率で「攻撃速度低下」デバフがかかる
+        slowAttack(this, target);
+        // プレイヤー・エネミーに攻撃したときに確率でノックバックする
+        knockBack(this, target);
+    }
+
+    // デバフの効果時間計算メソッド
+    updateDeBuffs(elapsedTime) {
+        let stopTimeLeft = this.statusEffects.deBuff.stop;
+        let slowAttackTimeLeft = this.statusEffects.deBuff.slowAttack.remainingTime;
+
+        // 攻撃速度低下のデバフが０秒より大きければ処理を処理を継続
+        if (slowAttackTimeLeft > 0) {
+            slowAttackTimeLeft = Math.max(0, slowAttackTimeLeft - elapsedTime * gameSpeed);
+            this.statusEffects.deBuff.slowAttack.remainingTime = slowAttackTimeLeft;
+            // 効果時間終了で倍率を戻す
+            if (slowAttackTimeLeft === 0) {
+                this.statusEffects.deBuff.slowAttack.atkFastMultiplier = 1;
+            }
+        }
+        // ストップのデバフが０より大きければ処理を停止
+        if (stopTimeLeft > 0) {
+            stopTimeLeft = Math.max(0, stopTimeLeft - elapsedTime * gameSpeed);
+            this.statusEffects.deBuff.stop = stopTimeLeft;
+            this.pauseAnimations();
+
+            // 効果時間が切れたらアニメーション再開
+            if (stopTimeLeft === 0) {
+                this.resumeAnimations();
+            }
+            return true;
+        }
+        return false;
+    }
+
 }
 
 // プレイヤー 子クラス
 class Player extends Character {
-    constructor(name, image, maxHp, atk, atkFast, atkRange, fast, trait, x, y, size, cost, buff, deBuff, plus) {
-        super(name, image, maxHp, atk, atkFast, atkRange, fast, trait, x, y, size);
+    constructor(name, image, maxHp, atk, atkFast, atkRange, fast, trait, buff, deBuff, attackArea, x, y, size, layer, cost, plus) {
+        super(name, image, maxHp, atk, atkFast, atkRange, fast, trait, buff, deBuff, attackArea, x, y, size, layer);
         this.cost = cost;
-        this.buff = buff ?? {};
-        this.deBuff = deBuff ?? {};
         // 攻撃モーションのx値
         this.attackX = 10;
         this.plus = plus;
     }
+
     // 接触している敵を1体取得する
     findTarget() {
         const target = enemies.find((enemy) => {
-            return enemy.x - (this.x + this.atkRange) <= 0 &&
-                this.x <= (enemy.x + 60);
+            return enemy.x - (this.x + this.layer.width + this.atkRange) <= 0 &&
+                this.x <= (enemy.x + enemy.layer.width);
         });
         return target;
     }
+
+    // 範囲攻撃に接敵している敵を全て取得する
+    findAreaTargets() {
+        const areaTargetsArray = enemies.filter((enemy) => {
+            const areaAttackResult = areaAttack(this, enemy);
+            if (areaAttackResult) {
+                return areaAttackResult;
+            }
+        });
+        return areaTargetsArray;
+    }
+
     // 接敵している場合、動きを止める
     shouldStop() {
         const target = this.findTarget();
-        if (this.x + this.atkRange >= enemyX || target) {
+        if (this.x + this.layer.width + this.atkRange >= enemyX || target) {
             return true;
         }
     }
@@ -548,22 +651,42 @@ class Player extends Character {
         // 接敵しているか確認
         if (target !== undefined) {
             // 前回の攻撃から１秒以上経過してるか
-            if (now - this.lateAttack >= this.atkFast / gameSpeed) {
-                target.hp -= this.atk;
+            if (now - this.lateAttack >= this.atkFast *
+                this.statusEffects.deBuff.slowAttack.atkFastMultiplier / gameSpeed) {
+                let attackTargets = [];
+                // 範囲攻撃か否か
+                if (this.trait.includes('areaAttack')) {
+                    attackTargets = this.findAreaTargets();
+                } else {
+                    attackTargets = [target];
+                }
+
+                // エネミーへの攻撃処理
+                attackTargets.forEach((target) => {
+                    // hp減算処理のメソッド起動
+                    this.attackTarget(target);
+                    // // エネミーのHPが０なら要素ごと削除と配列から削除 ※これは基本的に最後に置く
+                    enemyKnockDown(target);
+                });
+
                 this.lateAttack = now;
                 this.attackAnimation();
-                // エネミーのHPが０なら要素ごと削除と配列から削除
-                enemyKnockDown(target);
             }
         } else {
             // 敵拠点と接触したら
-            if (enemyX <= this.x + this.atkRange) {
+            if (enemyX <= this.x + this.layer.width + this.atkRange) {
                 if (!isGame) {
                     return;
                 }
                 // 前回の攻撃から１秒以上経過しているか
-                if (now - this.lateAttack >= this.atkFast / gameSpeed) {
-                    currentStage.hp -= this.atk * 10 + this.plus * 5;
+                if (now - this.lateAttack >= this.atkFast *
+                    this.statusEffects.deBuff.slowAttack.atkFastMultiplier / gameSpeed) {
+                    // 砦への攻撃力 ※ボスがいる場合に砦がワンパンされるのを阻止
+                    if (currentStage.bossWaves.length > 0 && completedSpawnsBoss.size === 0) {
+                        currentStage.hp = Math.max(currentStage.hp - (this.atk * 10 + this.plus * 5), 1);
+                    } else {
+                        currentStage.hp -= this.atk * 10 + this.plus * 5;
+                    }
                     this.lateAttack = now;
                     this.attackAnimation();
                     // 敵拠点のhpが0ならゲームクリア
@@ -577,9 +700,42 @@ class Player extends Character {
                         const clearDrop = giveClearReward(isFirstClear);
                         saveData();
                         gameResult('🏆', 'STAGE CLEAR!', '次のステージに挑戦しよう！', 'ステージ選択へ', true, clearDrop);
-                        // 強化機能 追加時の通知
+
+                        // 育成機能・育成上限の解放通知
+                        // ステージ3クリア
                         if (previousUnlockedStage < 4 && currentUnlockedStage >= 4) {
-                            unlockFunction('💎', 'キャラクター強化', 'キャラクターの強化機能が解放されました！');
+                            unlockFunction('💎', 'キャラクター強化',
+                                'キャラクターの強化機能が解放されました！強化上限は＋5です！');
+                        }
+
+                        // ステージ4クリア
+                        if (previousUnlockedStage < 5 && currentUnlockedStage >= 5) {
+                            unlockFunction('⬆️', 'レベル上限解放',
+                                'キャラクターのレベル上限がLv10になりました！');
+                        }
+
+                        // ステージ8クリア
+                        if (previousUnlockedStage < 9 && currentUnlockedStage >= 9) {
+                            unlockFunction('⬆️', 'レベル・強化上限解放',
+                                'レベル上限がLv15、強化上限が＋10になりました！');
+                        }
+
+                        // ステージ12クリア
+                        if (previousUnlockedStage < 13 && currentUnlockedStage >= 13) {
+                            unlockFunction('⬆️', 'レベル上限解放',
+                                'キャラクターのレベル上限がLv20になりました！');
+                        }
+
+                        // ステージ16クリア
+                        if (previousUnlockedStage < 17 && currentUnlockedStage >= 17) {
+                            unlockFunction('🌟', '進化・クラスチェンジ',
+                                '進化・クラスチェンジ機能が解放されました！レベル上限がLv30になりました！');
+                        }
+
+                        // ステージ20クリア
+                        if (previousUnlockedStage < 21 && currentUnlockedStage >= 21) {
+                            unlockFunction('💎', '強化上限解放',
+                                'キャラクターの強化上限が＋20になりました！');
                         }
                     }
                     enemyBaseHp.textContent = currentStage.hp;
@@ -602,21 +758,23 @@ function createCharacter(data, key) {
         data.rangeValue, //デフォルト60
         data.fast,
         data.trait,
+        data.buff,
+        data.deBuff,
+        data.attackArea,
         100, //出撃位置
         data.y,
         data.size,
+        data.layer,
         // プレイヤーのみ
         data.cost,
-        data.buff,
-        data.deBuff,
         PossessionCharacter[key].plus,
     );
 }
 
 // 敵 子クラス
 class Enemy extends Character {
-    constructor(name, image, maxHp, atk, atkFast, atkRange, fast, trait, x, y, size, dropMoney) {
-        super(name, image, maxHp, atk, atkFast, atkRange, fast, trait, x, y, size);
+    constructor(name, image, maxHp, atk, atkFast, atkRange, fast, trait, buff, deBuff, attackArea, x, y, size, layer, dropMoney) {
+        super(name, image, maxHp, atk, atkFast, atkRange, fast, trait, buff, deBuff, attackArea, x, y, size, layer);
 
         this.dropMoney = dropMoney;
         this.attackX = -10;
@@ -625,16 +783,27 @@ class Enemy extends Character {
     // 接触している敵を1体取得する
     findTarget() {
         const target = players.find((player) => {
-            return player.x + 60 >= this.x - (this.atkRange - 60) &&
-                this.x + 60 >= player.x;
+            return player.x + player.layer.width >= this.x - this.atkRange &&
+                this.x + this.layer.width >= player.x;
         });
         return target;
+    }
+
+    // 範囲攻撃に接敵しているプレイヤーを全て取得する
+    findAreaTargets() {
+        const areaTargetsArray = players.filter((player) => {
+            const areaAttackResult = areaAttack(this, player);
+            if (areaAttackResult) {
+                return areaAttackResult;
+            }
+        });
+        return areaTargetsArray;
     }
 
     // プレイヤーに接触している場合、動きを止める
     shouldStop() {
         const target = this.findTarget();
-        if (this.x - (this.atkRange - 60) <= playerX || target) {
+        if (this.x - this.atkRange <= playerX || target) {
             return true;
         }
     }
@@ -642,28 +811,37 @@ class Enemy extends Character {
     attackPlayer() {
         const now = Date.now();
         const target = this.findTarget();
-        // プレイヤーに接触しているか
+        // プレイヤーのキャラに接触しているか
         if (target !== undefined) {
             // 前回の攻撃から一秒以上たっているか
-            if (now - this.lateAttack >= this.atkFast / gameSpeed) {
-                target.hp -= this.atk;
+            if (now - this.lateAttack >= this.atkFast *
+                this.statusEffects.deBuff.slowAttack.atkFastMultiplier / gameSpeed) {
+                let attackTargets = [];
+                // 範囲攻撃か否か
+                if (this.trait.includes('areaAttack')) {
+                    attackTargets = this.findAreaTargets();
+                } else {
+                    attackTargets = [target];
+                }
+
+                // プレイヤーへの攻撃処理
+                attackTargets.forEach((target) => {
+                    // hp減算処理のメソッド起動
+                    this.attackTarget(target);
+                    // プレイヤーのキャラHPが０なら要素を削除と配列から削除
+                    playerKnockdown(target);
+                });
+
                 this.lateAttack = now;
                 this.attackAnimation();
-                // プレイヤーのHPが０なら要素を削除と配列から削除
-                if (target.hp <= 0) {
-                    target.moveAnimate?.cancel();
-                    target.moveAttack?.cancel();
-                    lostCharacterAnimation(target.character, -1, gameSpeed);
-                    const result = players.indexOf(target);
-                    players.splice(result, 1);
-                }
             }
         } else {
             // プレイヤーの拠点と接触したら
-            if (playerX >= this.x - (this.atkRange - 60)) {
+            if (playerX >= this.x - this.atkRange) {
                 if (!isGame) return;
                 // 前回の攻撃から1秒以上経過していたら
-                if (now - this.lateAttack >= this.atkFast / gameSpeed) {
+                if (now - this.lateAttack >= this.atkFast *
+                    this.statusEffects.deBuff.slowAttack.atkFastMultiplier / gameSpeed) {
                     playerCastle.hp -= this.atk * 10;
                     this.lateAttack = now;
                     this.attackAnimation();
@@ -682,11 +860,13 @@ class Enemy extends Character {
 
 // ステージのクラス
 class Stage {
-    constructor(id, maxHp, hp, enemyWaves, clearResult, stageProperty) {
+    constructor(id, maxHp, hp, bossKnockBack, enemyWaves, bossWaves, clearResult, stageProperty) {
         this.id = id;
         this.maxHp = maxHp;
         this.hp = hp;
+        this.bossKnockBack = bossKnockBack ?? 0;
         this.enemyWaves = enemyWaves;
+        this.bossWaves = bossWaves ?? [];
         this.clearResult = clearResult;
         this.stageProperty = stageProperty;
     }
@@ -697,7 +877,9 @@ function createStage(data) {
         data.id,
         data.stageMaxHp,
         data.stageHp,
+        data.bossKnockBack,
         data.enemyWaves,
+        data.bossWaves,
         data.clearResult,
         data.stageProperty,
     );
@@ -713,6 +895,14 @@ function changeStageBgm() {
     if (currentStage.stageProperty.bgm.stageBgm === '') return;
     battleBgm.src = currentStage.stageProperty.bgm.stageBgm;
     battleBgm.play();
+}
+// ボスの出現時のBGM変更処理
+function changeBossBgm() {
+    if (currentStage.stageProperty.bgm.bossBgm !== undefined) {
+        battleBgm.pause();
+        battleBgm.src = currentStage.stageProperty.bgm.bossBgm;
+        battleBgm.play();
+    }
 }
 
 // プレイヤーの所持金を表示する関数
@@ -732,10 +922,12 @@ function updateMaterialDisplay() {
     trainingMaterialN.textContent = playerData.material.N;
     trainingMaterialR.textContent = playerData.material.R;
     trainingMaterialSR.textContent = playerData.material.SR;
+    trainingMaterialSSR.textContent = playerData.material.SSR;
     // 育成画面のポップアップ
     popupMaterialN.textContent = playerData.material.N;
     popupMaterialR.textContent = playerData.material.R;
     popupMaterialSR.textContent = playerData.material.SR;
+    popupMaterialSSR.textContent = playerData.material.SSR;
 }
 
 updateGoldDisplay();
@@ -775,6 +967,9 @@ function resetGame() {
     // 敵の出撃している保存用配列のリセット
     enemies.length = 0;
     createEnemySpawnPatterns();
+    // 出撃条件のリセット
+    completedSpawns.clear();
+    completedSpawnsBoss.clear();
     // キャラと敵の表示をリセット
     characterLayer.innerHTML = '';
     // 砦のスキルのクールタイムのリセット
@@ -1037,7 +1232,7 @@ homeTrainingBtn.addEventListener('click', () => {
     unlockLevelUp();
     // ステージ4以降強化機能解禁
     unlockEnhance();
-    // ステージ15以降進化機能解禁
+    // ステージ16以降進化機能解禁
     unlockEvolution();
 });
 
@@ -1053,7 +1248,9 @@ function unlockEnhance() {
         trainingStrengthenBtn.disabled = false;
 
         // 強化レベルの解放条件
-        if (currentUnlockedStage >= 9) {
+        if (currentUnlockedStage >= 21) {
+            return 20;
+        } else if (currentUnlockedStage >= 9) {
             return 10;
         } else {
             return 5;
@@ -1065,8 +1262,12 @@ function unlockEnhance() {
 }
 // レベルアップの解禁条件
 function unlockLevelUp() {
-    if (currentUnlockedStage >= 9) {
-        return { maxLevel: 15, message: 'coming soon' };
+    if (currentUnlockedStage >= 17) {
+        return { maxLevel: 30, message: 'これ以上レベルは上がりません' };
+    } else if (currentUnlockedStage >= 13) {
+        return { maxLevel: 20, message: 'ステージ16でレベルキャップ解放' };
+    } else if (currentUnlockedStage >= 9) {
+        return { maxLevel: 15, message: 'ステージ12でレベルアップ解放' };
     } else if (currentUnlockedStage >= 5) {
         return { maxLevel: 10, message: 'ステージ8でレベルキャップ解放' };
     } else {
@@ -1075,10 +1276,11 @@ function unlockLevelUp() {
 }
 // 進化の解禁条件
 function unlockEvolution() {
-    if (currentUnlockedStage >= 15) {
+    if (currentUnlockedStage >= 17) {
         trainingEvolutionBtn.disabled = false;
     } else {
         trainingEvolutionBtn.disabled = true;
+        trainingEvolutionText.textContent = '？？？';
     }
 }
 
@@ -1278,30 +1480,46 @@ function gameLoop(timestamp) {
 
     // エネミーの出撃パターンを全て取得する
     enemySpawnPatterns.forEach((pattern) => {
-        pattern.elapsedTime += elapsedTime * gameSpeed;
         const enemyData = enemyResultData(pattern.waves, pattern.goCount);
+        // 次のデータがない場合は処理終了
+        if (enemyData === undefined) {
+            return;
+        } else if (enemyData.startAfter !== undefined &&
+            !completedSpawns.has(enemyData.startAfter)) {
+            return;
+        }
+
+        pattern.elapsedTime += elapsedTime * gameSpeed;
 
         // エネミー出撃のインターバル
-        if (enemyData !== undefined && pattern.elapsedTime >= enemyData.interval) {
+        if (pattern.elapsedTime >= enemyData.interval) {
             enemyGoSet(enemyData);
             pattern.goCount++;
             pattern.elapsedTime -= enemyData.interval;
+
+            // 次の敵データと異なる場合、出撃完了として記録する
+            if (enemyData !== enemyResultData(pattern.waves, pattern.goCount)) {
+                completedSpawns.add(enemyData.key);
+            }
         }
     });
+
+    // ボスの出撃判定
+    judgeBossGoSet();
 
     // 資金増加に必要な経過時間
     moneyElapsedTime += elapsedTime * gameSpeed;
     // 資金増加処理 ※1フレームにつき最大1回実行
-    if (moneyElapsedTime >= 100) {
-        increaseMoney();
-        moneyElapsedTime -= 100;
-    }
-    // 資金増加の正確性を優先する場合
-    // ※蓄積された経過時間に応じて複数回実行
-    // while (moneyElapsedTime >= 100) {
+    // if (moneyElapsedTime >= 100) {
     //     increaseMoney();
     //     moneyElapsedTime -= 100;
     // }
+    // 資金増加の正確性を優先する場合
+    // ※蓄積された経過時間に応じて複数回実行
+    while (moneyElapsedTime >= 100) {
+        increaseMoney();
+        moneyElapsedTime -= 100;
+    }
 
     // オート出撃ボタンがONの時に自動で出撃する処理
     if (isAuto) {
@@ -1327,12 +1545,20 @@ function gameLoop(timestamp) {
 
     // プレイヤーの自動移動
     players.forEach((player) => {
+        const deBuffResult = player.updateDeBuffs(elapsedTime);
+        if (deBuffResult) {
+            return;
+        }
         player.move();
         player.attackEnemy();
     });
 
     // エネミーの自動移動
     enemies.forEach((enemyGo) => {
+        const deBuffResult = enemyGo.updateDeBuffs(elapsedTime);
+        if (deBuffResult) {
+            return;
+        }
         enemyGo.move();
         enemyGo.attackPlayer();
     });
@@ -1471,19 +1697,18 @@ function autoIntervalStop() {
 gameSpeedBtn.addEventListener('click', () => {
     if (!isGame) return;
     if (gameSpeed === 1) {
-        gameSpeed = 2;
+        gameSpeed = 2.5;
         gameSpeedBtn.classList.add('active');
-
-    } else if (gameSpeed === 2) {
+    } else if (gameSpeed === 2.5) {
         gameSpeed = 1;
         gameSpeedBtn.classList.remove('active');
     }
     // 開発用
     // if (gameSpeed === 1) {
-    //     gameSpeed = 2;
+    //     gameSpeed = 2.5;
     //     gameSpeedBtn.classList.add('active');
 
-    // } else if (gameSpeed === 2) {
+    // } else if (gameSpeed === 2.5) {
     //     gameSpeed = 4;
     // } else if (gameSpeed === 4) {
     //     gameSpeed = 1;
@@ -1518,6 +1743,9 @@ function goCharacterCoolTimeGage() {
 
 // 出撃パターンの保存変数
 let enemySpawnPatterns = [];
+// 出撃完了した敵の保存
+const completedSpawns = new Set();
+const completedSpawnsBoss = new Set();
 
 // エネミーの出撃設定
 function enemyGoSet(enemyData) {
@@ -1532,7 +1760,8 @@ function enemyGoSet(enemyData) {
     // 敵のクラスインスタンスを生成
     const enemy = new Enemy(enemyObject.name, enemyObject.image,
         enemyObject.maxHp, enemyObject.atk, enemyObject.atkFast, enemyObject.rangeValue,
-        enemyObject.fast, enemyObject.trait, enemyStartX, enemyObject.y, enemyObject.size, enemyObject.dropMoney);
+        enemyObject.fast, enemyObject.trait, enemyObject.buff, enemyObject.deBuff, enemyObject.attackArea,
+        enemyStartX, enemyObject.y, enemyObject.size, enemyObject.layer, enemyObject.dropMoney);
     enemies.push(enemy);
     // enemyGoCount++;
     enemy.draw();
@@ -1560,6 +1789,30 @@ function getEnemyWaves() {
     }
 }
 
+// ボス出撃判定の関数
+function judgeBossGoSet() {
+    const bossWaves = currentStage.bossWaves;
+
+    bossWaves.forEach((boss, index) => {
+        if (completedSpawnsBoss.has(index)) {
+            return;
+        }
+
+        // 出現条件
+        if (currentStage.hp <= currentStage.maxHp * (boss.hpRate / 100)) {
+            if (completedSpawnsBoss.size === 0) {
+                changeBossBgm();
+                players.forEach((player) => {
+                    player.x = Math.max(player.x - currentStage.bossKnockBack, 0);
+                    player.character.style.left = `${player.x}px`;
+                });
+            }
+            enemyGoSet(boss);
+            completedSpawnsBoss.add(index);
+        }
+    });
+}
+
 // 出撃パターンごとの管理データを作成する
 function createEnemySpawnPatterns() {
     const waves = getEnemyWaves();
@@ -1568,6 +1821,7 @@ function createEnemySpawnPatterns() {
         return { waves: wave, elapsedTime: 0, goCount: 0 };
     });
 }
+
 // ------------------------------------------------------------
 // 増加用の所持金の初期値
 let increaseGold = 1;
@@ -1612,9 +1866,13 @@ moneyUpgradeBtn.addEventListener('click', () => {
 
 // ------------------------------------------------------------
 // 敵を撃破時の処理
+// エネミーのHPが０なら要素ごと削除と配列から削除
 function enemyKnockDown(enemy) {
-    // エネミーのHPが０なら要素ごと削除と配列から削除
     if (enemy.hp <= 0) {
+        const result = enemies.indexOf(enemy);
+        // 配列に対象がある場合のみ削除
+        if (result === -1) return;
+
         // 敵を撃破時のドロップ金がmax金額を超えないように調整する処理
         playerCastle.money = Math.min(
             playerCastle.maxMoney,
@@ -1624,11 +1882,27 @@ function enemyKnockDown(enemy) {
         enemy.moveAnimate?.cancel();
         enemy.moveAttack?.cancel();
         lostCharacterAnimation(enemy.character, 1, gameSpeed);
-        // enemy.character.remove();
-        const result = enemies.indexOf(enemy);
-        // 配列に対象がある場合のみ削除
-        if (result !== -1) {
-            enemies.splice(result, 1);
+        enemies.splice(result, 1);
+    }
+}
+
+// プレイヤーのキャラHPが０なら要素を削除と配列から削除
+function playerKnockdown(player) {
+    if (player.hp <= 0) {
+        const result = players.indexOf(player);
+        if (result === -1) return;
+
+        // 倒したプレイヤーキャラに特性goldUpを持っているキャラがいれば
+        const dropMoney = goldUp(player);
+
+        player.moveAnimate?.cancel();
+        player.moveAttack?.cancel();
+        lostCharacterAnimation(player.character, -1, gameSpeed);
+        players.splice(result, 1);
+        // 特性goldUpに値があった場合に変動あり
+        if (dropMoney > 0) {
+            playerCastle.money = Math.min(playerCastle.maxMoney, playerCastle.money + dropMoney);
+            money.textContent = playerCastle.money;
         }
     }
 }
@@ -1709,7 +1983,7 @@ function beamMakeAnimation() {
                     enemy.hp -= 1;
                     // ビームが当たるとノックバックする処理とhp０の敵はそのまま削除に進む
                     if (enemy.hp > 0) {
-                        enemy.x += 60;
+                        enemy.x = Math.min(enemy.x + 60, 1200 - enemy.layer.width);
                         enemy.character.style.left = `${enemy.x}px`;
                     }
                     enemyKnockDown(enemy);
@@ -2125,9 +2399,10 @@ function updateStrengthenCost(key) {
 // ガチャのデータ
 function rarityLottery() {
     return [
-        { id: 'N', val: 70 },
+        { id: 'N', val: 64 },
         { id: 'R', val: 25 },
-        { id: 'SR', val: 5 },
+        { id: 'SR', val: 8 },
+        { id: 'SSR', val: 3 },
     ];
 }
 
@@ -2251,10 +2526,10 @@ function loadData() {
     // プレイヤーデータへロード後のデータを代入
     playerData.gold = recoveryData.playerData.gold;
     playerData.tickets = recoveryData.playerData.tickets;
-    playerData.material = recoveryData.playerData.material;
 
     // 所持キャラクターへロード後のデータを代入
     Object.assign(PossessionCharacter, recoveryData.PossessionCharacter);
+    Object.assign(playerData.material, recoveryData.playerData.material);
 
     // パーティ編成をロード後の編成状態へ書き換える
     savedParty = [...recoveryData.savedParty];
